@@ -219,3 +219,36 @@ def apply_rope_with_cos_sin_cache_inplace(
         apply_rope_inplace(
             q, k, cos_sin_cache, positions, is_neox=is_neox, rope_dim=rope_dim
         )
+
+
+
+# ---- kvjoint fallback: pure-torch RoPE when the nvcc JIT is unavailable ----
+def _kvj_rope_torch(q, k, cos_sin_cache, positions, is_neox, rope_dim=0):
+    assert is_neox, "fallback RoPE only implements the GPT-NeoX layout"
+    rd = rope_dim or cos_sin_cache.size(-1)
+    half = rd // 2
+    nc = cos_sin_cache[positions]
+    cos = nc[:, :half].unsqueeze(1).float()
+    sin = nc[:, half:].unsqueeze(1).float()
+
+    def _rot(x):
+        xf = x.float()
+        x1, x2 = xf[..., :half], xf[..., half:rd]
+        out = xf.clone()
+        out[..., :half] = x1 * cos - x2 * sin
+        out[..., half:rd] = x1 * sin + x2 * cos
+        x.copy_(out.to(x.dtype))
+
+    _rot(q)
+    _rot(k)
+
+
+_kvj_orig_apply_rope_inplace = apply_rope_inplace
+
+
+def apply_rope_inplace(q, k, cos_sin_cache, positions, *, is_neox, rope_dim=0):
+    try:
+        return _kvj_orig_apply_rope_inplace(
+            q, k, cos_sin_cache, positions, is_neox=is_neox, rope_dim=rope_dim)
+    except Exception:
+        return _kvj_rope_torch(q, k, cos_sin_cache, positions, is_neox, rope_dim)

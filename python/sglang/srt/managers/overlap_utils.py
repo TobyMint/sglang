@@ -31,7 +31,7 @@ if _is_cuda or _is_hip:
         resolve_future_token_ids_cuda,
     )
 
-    _resolve_future_token_ids = resolve_future_token_ids_cuda
+    _resolve_future_token_ids = _resolve_future_token_ids_native  # patched: no nvcc C++20 on host
 else:
     _resolve_future_token_ids = _resolve_future_token_ids_native
 

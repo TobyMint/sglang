@@ -1929,6 +1929,8 @@ class ModelRunner(ModelRunnerKVCacheMixin):
                 self.kv_cache_dtype = fp8_dtype
             else:
                 self.kv_cache_dtype = torch.float8_e4m3fn
+        elif self.server_args.kv_cache_dtype == "int2_kivi":
+            self.kv_cache_dtype = torch.bfloat16
         elif self.server_args.kv_cache_dtype in ("bf16", "bfloat16"):
             self.kv_cache_dtype = torch.bfloat16
         elif self.server_args.kv_cache_dtype == "fp4_e2m1":

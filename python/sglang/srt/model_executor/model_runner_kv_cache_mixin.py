@@ -678,7 +678,30 @@ class ModelRunnerKVCacheMixin:
                     **extra_args,
                 )
             else:
-                if is_float4_e2m1fn_x2(self.kv_cache_dtype):
+                if self.server_args.kv_cache_dtype == "int2_kivi":
+                    from sglang.srt.mem_cache.int2_kv_pool import MHATokenToKVPoolINT2
+
+                    self.token_to_kv_pool = MHATokenToKVPoolINT2(
+                        self.max_total_num_tokens,
+                        page_size=self.page_size,
+                        dtype=self.dtype,
+                        head_num=self.model_config.get_num_kv_heads(
+                            get_attention_tp_size()
+                        ),
+                        head_dim=self.model_config.head_dim,
+                        layer_num=self.num_effective_layers,
+                        device=self.device,
+                        enable_memory_saver=self.server_args.enable_memory_saver,
+                        start_layer=self.start_layer,
+                        end_layer=self.end_layer,
+                        group=int(__import__("os").environ.get("SGLANG_INT2_GROUP", "32")),
+                        resid=128,
+                        window=int(__import__("os").environ.get("SGLANG_INT2_WINDOW", "256")),
+                        head_tokens=int(__import__("os").environ.get("SGLANG_INT2_HEAD", "0")),
+                        max_num_reqs=min(max(int(getattr(self, "max_running_requests", 32)), 1),
+                                         int(__import__("os").environ.get("SGLANG_INT2_MAXREQS", "32"))),
+                    )
+                elif is_float4_e2m1fn_x2(self.kv_cache_dtype):
                     self.token_to_kv_pool = MHATokenToKVPoolFP4(
                         self.max_total_num_tokens,
                         page_size=self.page_size,

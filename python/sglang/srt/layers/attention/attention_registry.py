@@ -241,3 +241,10 @@ def create_intel_xpu_backend(runner):
     from sglang.srt.layers.attention.xpu_backend import XPUAttentionBackend
 
     return XPUAttentionBackend(runner)
+
+
+@register_attention_backend("int2v")
+def create_int2v_backend(runner):
+    from sglang.srt.layers.attention.int2_backend import Int2VAttnBackend
+
+    return Int2VAttnBackend(runner)
