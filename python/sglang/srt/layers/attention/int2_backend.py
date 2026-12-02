@@ -849,18 +849,11 @@ class Int2VAttnBackend(AttentionBackend):
                 out = torch.zeros(1, Hq, D, dtype=q_.dtype, device=q_.device)
                 t3 = self._tick("stub", t0)
             elif self.fused:
-                from .triton_decode import fused_decode
-                li_pool = li - pool.start_layer
-                out = fused_decode(
-                    q_[i], pool.get_key_buffer(li), locs,
-                    pool.v_buffer[li_pool], pool.v_scale[li_pool],
-                    pool.v_zero[li_pool],
-                    pool.v_stage[li_pool], stage_sl,
-                    sl, comp, self.group, layer.scaling,
-                    head_v=(pool.v_head[li_pool]
-                            if pool.head_tokens > 0 else None),
-                    head_tokens=pool.head_tokens)
-                out = out[None]                       # [1, Hq, D]
+                # predates the current kernel signature; fail loudly instead of
+                # raising ImportError inside the forward pass
+                raise NotImplementedError(
+                    "SGLANG_INT2_FUSED is not wired to fused_decode_int2; "
+                    "use the mirror path or call the kernel directly")
                 t3 = self._tick("fused", t0)
             else:
                 _mark("pre_kv")

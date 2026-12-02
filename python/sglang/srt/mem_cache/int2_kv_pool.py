@@ -98,8 +98,10 @@ class MHATokenToKVPoolINT2(MHATokenToKVPool):
                 self.v_zero = [
                     torch.zeros((m, n, ng), dtype=torch.float16, device=self.device)
                     for _ in range(self.layer_num)]
+                # bf16, not fp16: this buffer is a straight copy of the model's
+                # values, so it must have the model's exponent range.
                 self.v_head = [
-                    torch.zeros((self.head_tokens, n, k), dtype=torch.float16,
+                    torch.zeros((self.head_tokens, n, k), dtype=self.dtype,
                                 device=self.device)
                     for _ in range(self.layer_num)
                 ]
@@ -144,7 +146,7 @@ class MHATokenToKVPoolINT2(MHATokenToKVPool):
         if self.head_tokens > 0 and positions is not None:
             hm = positions < self.head_tokens
             if bool(hm.any()):
-                self.v_head[li][positions[hm]] = v[hm].to(torch.float16)
+                self.v_head[li][positions[hm]] = v[hm].to(self.dtype)
 
     @torch.no_grad()
     def write_codes(self, layer_id: int, loc: torch.Tensor, codes: torch.Tensor,
