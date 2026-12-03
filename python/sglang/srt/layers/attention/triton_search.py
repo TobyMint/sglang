@@ -151,3 +151,66 @@ def quantize_block_inplace_arrays(v: torch.Tensor, codes: torch.Tensor,
         return True
     except Exception:  # pragma: no cover
         return False
+
+try:
+    @triton.jit
+    def _quant_pack_kernel(V, LOCS, OUT_BYTES, OUT_STEP, OUT_ZERO,
+                           N, H, D, EPS,
+                           G: tl.constexpr, BITS_MAX: tl.constexpr,
+                           DBLK: tl.constexpr):
+        """One program per (token, head): all D channels, all NG groups.
+
+        The first version used one program per (token, head, group) with 32
+        threads, i.e. 64 bytes per block: it ran at a fifth of the bandwidth and
+        cost 0.7 ms per layer.  128 channels per block gives two full 128-byte
+        transactions per warp and packs the whole 32 bytes of output in one go.
+        """
+        pid = tl.program_id(0)
+        h = pid % H
+        t = pid // H
+        NG: tl.constexpr = DBLK // G
+        d = tl.arange(0, DBLK)
+        v = tl.load(V + (t * H + h) * D + d).to(tl.float32)
+        vg = tl.reshape(v, (NG, G))
+        mn = tl.min(vg, axis=1) - EPS
+        mx = tl.max(vg, axis=1) + EPS
+        scale = BITS_MAX / (mx - mn)
+        scale = scale.to(tl.float16).to(tl.float32)
+        mn = mn.to(tl.float16).to(tl.float32)
+        q = tl.extra.cuda.libdevice.round((vg - mn[:, None]) * scale[:, None])
+        q = tl.minimum(tl.maximum(q, 0.0), BITS_MAX).to(tl.int32)   # [NG, G]
+        # 4 codes -> 1 byte inside each group
+        q3 = tl.reshape(q, (NG, G // 4, 4))
+        four = tl.arange(0, 4)[None, None, :]
+        b0 = tl.sum(tl.where(four == 0, q3, 0), axis=2)
+        b1 = tl.sum(tl.where(four == 1, q3, 0), axis=2)
+        b2 = tl.sum(tl.where(four == 2, q3, 0), axis=2)
+        b3 = tl.sum(tl.where(four == 3, q3, 0), axis=2)
+        packed = (b0 | (b1 << 2) | (b2 << 4) | (b3 << 6)).to(tl.uint8)  # [NG, G/4]
+        flat = tl.reshape(packed, (DBLK // 4,))
+        loc = tl.load(LOCS + t)
+        tl.store(OUT_BYTES + (loc * H + h) * (DBLK // 4) + tl.arange(0, DBLK // 4), flat)
+        gd = tl.arange(0, NG)
+        tl.store(OUT_STEP + (loc * H + h) * NG + gd, (1.0 / scale).to(tl.float16))
+        tl.store(OUT_ZERO + (loc * H + h) * NG + gd, mn.to(tl.float16))
+
+    def quantize_pack_into(v, locs, out_bytes, out_step, out_zero, group, bits):
+        """v [n,H,D] bf16; locs [n]; out_* are the pool buffers."""
+        if not HAVE_TRITON or not v.is_cuda or bits != 2:
+            return False
+        n, H, D = v.shape
+        ng = D // group
+        if D % group or group % 4:
+            return False
+        locs64 = locs if locs.dtype == torch.int64 else locs.to(torch.int64)
+        try:
+            _quant_pack_kernel[(n * H,)](
+                v.contiguous(), locs64, out_bytes, out_step, out_zero,
+                n, H, D, 1e-6,
+                G=group, BITS_MAX=float(2 ** bits - 1), DBLK=D, num_warps=max(1, D // 32))
+            return True
+        except Exception:                                  # pragma: no cover
+            return False
+except Exception:                                          # pragma: no cover
+    def quantize_pack_into(v, locs, out_bytes, out_step, out_zero, group, bits):
+        return False

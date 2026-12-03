@@ -99,7 +99,8 @@ class MHATokenToKVPoolINT2(MHATokenToKVPool):
                     torch.zeros((m, n, ng), dtype=torch.float16, device=self.device)
                     for _ in range(self.layer_num)]
                 # bf16, not fp16: this buffer is a straight copy of the model's
-                # values, so it must have the model's exponent range.
+                # values, so it must have the model's exponent range.  fp16 would
+                # silently turn |v| > 65504 into inf and denormalise tiny values.
                 self.v_head = [
                     torch.zeros((self.head_tokens, n, k), dtype=self.dtype,
                                 device=self.device)
@@ -134,6 +135,8 @@ class MHATokenToKVPoolINT2(MHATokenToKVPool):
         _d = _os.environ.get("SGLANG_INT2_BREAKDOWN") == "1"
         _t0 = _t.perf_counter()
         li = self._li(layer_id)
+        if loc.dtype != torch.int32:
+            loc = loc.to(torch.int32)
         self.k_buffer[li][loc] = k.to(self.dtype)
         if _d:
             torch.cuda.synchronize()
@@ -152,7 +155,26 @@ class MHATokenToKVPoolINT2(MHATokenToKVPool):
     def write_codes(self, layer_id: int, loc: torch.Tensor, codes: torch.Tensor,
                     step: torch.Tensor, zero: torch.Tensor):
         li = self._li(layer_id)
-        self.v_buffer[li][loc] = pack_codes(codes)
+        # pack on the device: the python version builds four [n,H,D] temporaries
+        # per layer, which dominated the prefill's CPU time
+        n, H, D = codes.shape
+        tmp = self.__dict__.setdefault("_packbuf", {})
+        key = (n, H, D, codes.device)
+        buf = tmp.get(key)
+        if buf is None:
+            buf = torch.empty(n, H, D // 4, dtype=torch.uint8, device=codes.device)
+            tmp[key] = buf
+            if len(tmp) > 4:
+                tmp.pop(next(iter(tmp)))
+        fast = getattr(triton_write, "pack_codes_fast", None)
+        if fast is None:
+            try:                                   # the kernel lives with the kernels
+                from ..layers.attention.triton_write import pack_codes_fast as fast
+            except Exception:
+                fast = None
+        if fast is None or not fast(codes, buf):
+            buf = pack_codes(codes)
+        self.v_buffer[li][loc] = buf
         self.v_scale[li][loc] = step.to(self.v_scale[li].dtype)
         self.v_zero[li][loc] = zero.to(self.v_zero[li].dtype)
 

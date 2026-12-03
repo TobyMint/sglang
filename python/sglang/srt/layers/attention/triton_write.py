@@ -94,3 +94,50 @@ def write_kv_device_pos(k: torch.Tensor, v: torch.Tensor, k_mirror: torch.Tensor
                                k_mirror.reshape(-1), v_mirror.reshape(-1),
                                seq_lens, HKV=HKV, D=D, BLOCK=256)
     return True
+
+
+try:
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _pack_kernel(codes_ptr, out_ptr, n_elem, D: tl.constexpr, BLK: tl.constexpr):
+        pid = tl.program_id(0)
+        off = pid * BLK + tl.arange(0, BLK)
+        mask = off < n_elem
+        c = tl.load(codes_ptr + off, mask=mask, other=0).to(tl.int32)
+        tl.store(out_ptr + off, c.to(tl.uint8), mask=mask)
+
+    @triton.jit
+    def _pack4_kernel(codes_ptr, out_ptr, n_tok, D4: tl.constexpr, BLK: tl.constexpr):
+        """codes [n, D] int8 -> packed [n, D/4] uint8, four codes per byte."""
+        pid = tl.program_id(0)
+        row = pid // D4
+        col = pid % D4
+        base = row * (D4 * 4) + col * 4
+        c0 = tl.load(codes_ptr + base + 0).to(tl.int32)
+        c1 = tl.load(codes_ptr + base + 1).to(tl.int32)
+        c2 = tl.load(codes_ptr + base + 2).to(tl.int32)
+        c3 = tl.load(codes_ptr + base + 3).to(tl.int32)
+        tl.store(out_ptr + row * D4 + col,
+                 (c0 | (c1 << 2) | (c2 << 4) | (c3 << 6)).to(tl.uint8))
+
+    def pack_codes_fast(codes: torch.Tensor, out: torch.Tensor) -> bool:
+        """Write codes into a preallocated packed buffer with one launch."""
+        if not codes.is_cuda or codes.dim() != 3:
+            return False
+        n, H, D = codes.shape
+        if D % 4:
+            return False
+        flat = codes.reshape(n * H, D).contiguous()
+        n_tok = n * H
+        grid = (n_tok * (D // 4),)
+        try:
+            _pack4_kernel[grid](flat, out.reshape(n_tok, D // 4), n_tok,
+                                D4=D // 4, BLK=1, num_warps=1)
+            return True
+        except Exception:
+            return False
+except Exception:                                        # pragma: no cover
+    def pack_codes_fast(codes, out):
+        return False

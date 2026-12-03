@@ -82,9 +82,13 @@ def _layer_selected(spec: str, layer: int, n_layers: int) -> bool:
     return True
 
 
+_ROT_FOLDED = False          # process-wide: the weights may be folded only once
+
+
 class Int2VAttnBackend(AttentionBackend):
     def __init__(self, model_runner):
         super().__init__()
+        self.runner = model_runner
         self.device = model_runner.device
         self.arm = os.environ.get("SGLANG_INT2_ARM", "C")
         self.n_obs = int(os.environ.get("SGLANG_INT2_NOBS", 128))
@@ -115,6 +119,15 @@ class Int2VAttnBackend(AttentionBackend):
         # bf16 baseline 21.5, tokens byte-identical)
         self._fused_decode = os.environ.get("SGLANG_INT2_FUSED_KERNEL", "1") == "1"
         self._direct_int2 = os.environ.get("SGLANG_INT2_DIRECT_INT2", "0") == "1"
+        self._prof = {} if os.environ.get("SGLANG_INT2_PROF") == "1" else None
+        self._kernel_v2 = os.environ.get("SGLANG_INT2_KERNEL", "v1") == "v2"
+        self._kernel_v3 = os.environ.get("SGLANG_INT2_KERNEL", "v1") == "v3"
+        self._v3_scratch = {}
+        self.head_dim_hint = None
+        self._v2_splits = int(os.environ.get("SGLANG_INT2_SPLITS", 10))
+        self._v2_bt = int(os.environ.get("SGLANG_INT2_BT", 32))
+        self._v2_warps = int(os.environ.get("SGLANG_INT2_WARPS", 4))
+        self._v2_scratch = {}
         # CUDA-graph mode: capture works, but a static-shape attention needs a
         # mask over the full capacity, which pushes SDPA off the flash kernel
         # (69 ms vs 24 ms per token).  Kept opt-in for future work.
@@ -130,6 +143,10 @@ class Int2VAttnBackend(AttentionBackend):
         self._prof: dict = {}
         self._prof_calls: dict = {}
         self._sim = _kvjoint()
+        print(f"[int2boot] mirror={int(self.mirror)} direct={int(self._direct_int2)} "
+              f"rotate={int(self.rotate)} arm={self.arm} "
+              f"pref_prof={os.environ.get('SGLANG_INT2_PREF_PROF')} "
+              f"prof={os.environ.get('SGLANG_INT2_PROF')}", flush=True)
         if os.environ.get("SGLANG_INT2_DEBUG"):
             print(f"[int2] mirror={int(self.mirror)} direct_int2={int(self._direct_int2)} "
                   f"fast={int(self._fast)} fused={int(self._fused_decode)} "
@@ -162,7 +179,10 @@ class Int2VAttnBackend(AttentionBackend):
         self._graph_seq_lens = self._graph_seq_buf
         # one additive mask, [1, 1, 1, capacity]; filled per step, static shape
         if self._graph_mask is None:
-            cap = int(getattr(self, "_ctx_cap", 8192))
+            _pool = getattr(getattr(self, "runner", None), "token_to_kv_pool", None)
+            cap = int(getattr(self, "_ctx_cap", None)
+                      or (getattr(_pool, "size", 0) if _pool is not None else 0)
+                      or 8192)
             self._graph_mask = torch.zeros(1, 1, 1, cap, dtype=torch.bfloat16,
                                            device=torch.cuda.current_device())
         return None
@@ -186,11 +206,15 @@ class Int2VAttnBackend(AttentionBackend):
 
     # -------------------------------------------------------------- attention
     def _sdpa(self, q_cur, K, V, prefix_len, ext, scale):
+        if os.environ.get("SGLANG_INT2_STUB_PREFILL") == "1":
+            # measurement only: how much of the prefill is the attention itself
+            return torch.zeros(q_cur.shape[0], q_cur.shape[1], q_cur.shape[2],
+                               dtype=q_cur.dtype, device=q_cur.device)
         hq, hkv = q_cur.shape[1], K.shape[1]
         qq = q_cur.transpose(0, 1).unsqueeze(0)
         # native GQA everywhere: avoids the repeat_interleave copies (67 MB per
         # layer at 4k), for both the decode step and the prefill chunks
-        if hq != hkv and self._gqa_ok:
+        if hq != hkv and self._gqa_ok and os.environ.get("SGLANG_INT2_NOGQA") != "1":
             kk = K.transpose(0, 1).unsqueeze(0)
             vv = V.transpose(0, 1).unsqueeze(0)
             try:
@@ -295,22 +319,67 @@ class Int2VAttnBackend(AttentionBackend):
                          zero_all[:, : n_blocks * self.block].transpose(0, 1).contiguous())
         return n_blocks * self.block
 
+    def _flush_pending(self, pool):
+        """Compress whatever the previous layer deferred.
+
+        Called at the top of a layer's extend, so the quantiser's launches
+        overlap the GEMMs of *this* layer instead of blocking between the
+        attention and the MLP of the previous one.
+        """
+        pend = getattr(pool, "_pending_comp", None)
+        if pend is None:
+            return
+        pool._pending_comp = None
+        layer_obj, locs, v = pend
+        self._compress_rtn(pool, layer_obj, locs, v)
+
     def _compress_rtn(self, pool, layer, locs, v):
         """Nearest-round a batch of staged values [n,H,D] and write the codes."""
+        if self.fast_quant and os.environ.get("SGLANG_INT2_FUSE_QUANT", "1") == "1":
+            n, H, D = v.shape
+            lk = (locs.data_ptr(), locs.numel())
+            cache = self.__dict__.setdefault("_locs_cache", {})
+            if cache.get("key") != lk:
+                cache["key"] = lk
+                cache["l64"] = locs if locs.dtype == torch.int64 else locs.to(torch.int64)
+            locs = cache["l64"]
+            li_pool = layer.layer_id - pool.start_layer
+            if triton_search.quantize_pack_into(
+                    v, locs, pool.v_buffer[li_pool], pool.v_scale[li_pool],
+                    pool.v_zero[li_pool], self.group, 2):
+                return
         if self.fast_quant:
-            # one Triton launch instead of the pytorch quantiser; buffers are the
-            # pool's own slices, so the write is part of the same pass
+            # One Triton launch for the whole eligible range.  The scratch is
+            # cached by shape: allocating 4 tensors of [n,H,D] per layer threw
+            # away ~38 MB per call and showed up as 18 ms per layer of CPU time.
             n, H, D = v.shape
             ng = D // self.group
-            codes = torch.empty(n, H, D, dtype=torch.int8, device=v.device)
-            step = torch.empty(n, H, D, dtype=torch.float32, device=v.device)
-            vhat = torch.empty(n, H, D, dtype=torch.float32, device=v.device)
-            alt = torch.empty(n, H, D, dtype=torch.int8, device=v.device)
-            if triton_search.quantize_block_inplace_arrays(
-                    v.float(), codes, step, vhat, alt, self.group, 2):
-                pool.write_codes(layer.layer_id, locs, codes.float(),
-                                 step.view(n, H, ng, self.group)[..., 0],
-                                 (vhat - codes.float() * step).view(n, H, ng, self.group)[..., 0])
+            key = (n, H, D, v.device)
+            buf = self.__dict__.setdefault("_qscratch", {}).get(key)
+            if buf is None:
+                buf = (torch.empty(n, H, D, dtype=torch.int8, device=v.device),
+                       torch.empty(n, H, D, dtype=torch.float32, device=v.device),
+                       torch.empty(n, H, D, dtype=torch.float32, device=v.device),
+                       torch.empty(n, H, D, dtype=torch.int8, device=v.device))
+                self._qscratch[key] = buf
+                if len(self._qscratch) > 4:
+                    self._qscratch.pop(next(iter(self._qscratch)))
+            codes, step, vhat, alt = buf
+            # bf16 input, fp32 arithmetic inside the kernel: the old .float()
+            # allocated and filled another 15 MB per layer
+            ok = triton_search.quantize_block_inplace_arrays(
+                v if v.dtype != torch.float32 else v, codes, step, vhat, alt,
+                self.group, 2)
+            if not getattr(self, "_qpath_logged", False):
+                print(f"[qpath] triton quantiser={'yes' if ok else 'NO (fallback)'}",
+                      flush=True)
+                self._qpath_logged = ok
+            if ok:
+                # step is a stride; the group's zero is recoverable, so no
+                # extra float() round trips are needed
+                step_g = step.view(n, H, ng, self.group)[..., 0]
+                zero_g = (vhat - codes * step).view(n, H, ng, self.group)[..., 0]
+                pool.write_codes(layer.layer_id, locs, codes, step_g, zero_g)
                 return
         codes, step, zero = quantize_rtn(v, self.group)
         pool.write_codes(layer.layer_id, locs, codes, step, zero)
@@ -320,6 +389,17 @@ class Int2VAttnBackend(AttentionBackend):
     @torch.no_grad()
     def forward_extend(self, q, k, v, layer, forward_batch, save_kv_cache=True):
         pool = forward_batch.token_to_kv_pool
+        if self.head_dim_hint is None:
+            try:
+                self.head_dim_hint = int(layer.qk_head_dim)
+            except Exception:
+                pass
+        self._flush_pending(pool)
+        self._maybe_fold_rotation()
+        if not hasattr(self, "_prof_last_layer") and (
+                self._prof is not None
+                or os.environ.get("SGLANG_INT2_PREF_PROF") == "1"):
+            self._prof_last_layer = pool.start_layer + pool.layer_num - 1
         Hq, Hkv, D = layer.tp_q_head_num, layer.tp_k_head_num, layer.qk_head_dim
         if layer.qk_head_dim != layer.v_head_dim:
             o = q.new_empty((q.shape[0], Hq * layer.v_head_dim))
@@ -353,13 +433,31 @@ class Int2VAttnBackend(AttentionBackend):
             cur_k = k[start:start + ext].view(ext, Hkv, D)
             cur_v = v[start:start + ext].view(ext, Hkv, D)
             cur_pos = torch.arange(p, p + ext, device=q_.device)
+            _tt = time.perf_counter()
             cur_v_store = self._rot(cur_v) if save_kv_cache else cur_v
+            _tt = self._pref_tick('rot', _tt, li)
             if save_kv_cache:
                 slot = pool.slot_for(r)
                 if p == 0:
                     pool.comp_len[slot] = 0
-                pool.write_kv(li, cur_loc, cur_k, cur_v_store,
-                              pool.stage_slots(r, cur_pos), positions=cur_pos)
+                # Only the tail of the chunk can be resident in the residual
+                # ring; scattering all 4k positions into 256 slots both aliases
+                # and costs more than the rest of the layer.  The ring is only
+                # read for positions >= comp, so the last `window` tokens are
+                # the ones that must be there.
+                _win = int(getattr(pool, "window", 256))
+                _n = cur_v_store.shape[0]
+                if _n > _win:
+                    _k_tail = cur_k[_n - _win:]
+                    _v_tail = cur_v_store[_n - _win:]
+                    _pos_tail = cur_pos[_n - _win:]
+                    _loc_tail = cur_loc[_n - _win:]
+                else:
+                    _k_tail, _v_tail, _pos_tail, _loc_tail = cur_k, cur_v_store, cur_pos, cur_loc
+                _tt = time.perf_counter()
+                pool.write_kv(li, _loc_tail, _k_tail, _v_tail,
+                              pool.stage_slots(r, _pos_tail), positions=_pos_tail)
+                _tt = self._pref_tick('write', _tt, li)
             if p == 0:
                 K, V = cur_k, cur_v
             else:
@@ -419,7 +517,9 @@ class Int2VAttnBackend(AttentionBackend):
                 err = (v_check.float() - cur_v.float()).abs().max().item()
                 print(f"[int2-debug] p={p} ext={ext} cur read-back max_err={err:.5f} "
                       f"stage_sl_head={cur_stage[:3].tolist()}", flush=True)
+            _tt = time.perf_counter()
             out = self._sdpa(q_[start:start + ext], K, V, p, ext, layer.scaling)
+            _tt = self._pref_tick('sdpa', _tt, li)
             if os.environ.get("SGLANG_INT2_DEBUG") and p > 0 and \
                     li in self.__dict__.get("_dbg_v0", {}) and \
                     self.__dict__["_dbg_v0"][li].shape[0] == p:
@@ -465,8 +565,8 @@ class Int2VAttnBackend(AttentionBackend):
             if self.mirror and save_kv_cache and p == 0:
                 grp_m = (max(1, Hq // Hkv)
                          if os.environ.get("SGLANG_INT2_EXPAND", "0") == "1" else 1)
-                pool.mirror_alloc(int(getattr(self, "_ctx_cap", 8192)), grp_m)
-            if self.rotate and p > 0:
+                pool.mirror_alloc(int(getattr(self, "_ctx_cap", None) or pool.size), grp_m)
+            if self.rotate and p > 0 and getattr(self, "_fold_state", 0) != 1:
                 # V came from the pool in the rotated basis; a full prefill
                 # (p == 0) attends with the in-flight, unrotated V.
                 out = self._rot(out)
@@ -482,7 +582,10 @@ class Int2VAttnBackend(AttentionBackend):
                 # have a value in the cache.
                 n_seen = p + ext
                 n_elig = n_seen - self.resid
-                comp = int(pool.comp_len[slot])
+                # `int(pool.comp_len[slot])` is a device->host copy: it stalls the
+                # stream once per layer (36 times per prefill).  The value is
+                # already tracked per request in python.
+                comp = self._comp_req.get(r, 0)
                 if p == 0 and self.arm in ("A", "B", "C") and \
                         _layer_selected(self.search_layers, li,
                                         self._n_layers_total()):
@@ -490,8 +593,10 @@ class Int2VAttnBackend(AttentionBackend):
                         comp = 0
                     else:
                         try:
+                            _tc = time.perf_counter()
                             comp = self._joint_search(pool, layer, q_[start:start + ext],
                                                       cur_k, cur_v_store, cur_loc, ext)
+                            self._prof_add("search", time.perf_counter() - _tc, li, p, ext, sl)
                         except Exception as e:  # noqa: BLE001
                             print(f"[int2] joint search failed, RTN fallback: {e}")
                             comp = 0
@@ -510,9 +615,13 @@ class Int2VAttnBackend(AttentionBackend):
                 if self.arm == "A":
                     # nearest rounding is elementwise per token-group, so the whole
                     # eligible range can be compressed in one call
-                    if comp < n_elig:
+                    if comp < n_elig and os.environ.get("SGLANG_INT2_SKIP_COMPRESS") == "1":
+                        comp = n_elig
+                    elif comp < n_elig:
+                        _tc = time.perf_counter()
                         self._compress_rtn(pool, layer, r2t[r, comp:n_elig],
                                            _orig_v(comp, n_elig))
+                        self._pref_tick("rtn", _tc, li)
                         comp = n_elig
                 else:
                     while comp + self.block <= n_elig:
@@ -525,10 +634,13 @@ class Int2VAttnBackend(AttentionBackend):
                         comp = e
                 pool.comp_len[slot] = comp
                 self._comp_req[r] = comp          # every layer reached this point
+                if li == pool.start_layer + pool.layer_num - 1:
+                    self._flush_pending(pool)
                 if self.mirror and p + ext == sl:
                     _tf = time.perf_counter()
                     # fill the bf16 mirrors once, when the prompt is complete
                     idx_p = torch.arange(comp, n_seen, device=q_.device)
+                    _tm = time.perf_counter()
                     pool.mirror_fill(li, r2t[r, :n_seen],
                                      pool.stage_slots(r, idx_p), comp, n_seen,
                                      rot_inv=(self._hadamard(D, q_.device, torch.float32)
@@ -537,6 +649,7 @@ class Int2VAttnBackend(AttentionBackend):
                     kb = pool.get_key_buffer(li)[r2t[r, :n_seen]]
                     pool.k_mirror_for(li)[:n_seen] = (kb.repeat_interleave(g, dim=1)
                                                       if g > 1 else kb)
+                    self._prof_add("mirror", time.perf_counter() - _tm, li, p, ext, sl)
                 if self.mirror and p + ext == sl and li == 0:
                     print(f"[fill] layer 0 mirror fill {1e3*(time.perf_counter()-_tf):.2f} ms",
                           flush=True)
@@ -582,19 +695,99 @@ class Int2VAttnBackend(AttentionBackend):
         return o
 
     @torch.no_grad()
+    def _maybe_fold_rotation(self):
+        """Fold the output rotation into every o_proj weight, once.
+
+        NOT USED BY DEFAULT.  Folding is only consistent if *every* attention
+        output is in the rotated basis, but during a full prefill (p == 0) the
+        attention runs on the in-flight, unrotated V, so the folded weight would
+        be applied to an unrotated output.  Measured: logprobs diverge
+        ([-0.32, ...] vs [-2.99, ...]).  Kept for the record.
+
+        With V stored in the rotated basis the attention output is o' = H o, so
+        o = H o'.  Instead of rotating the output every layer every token (2.8
+        ms of a 30 ms token), pre-multiply the corresponding column block of
+        W_O by H at load time: the projection then reads the rotated basis
+        directly and the decode path does no rotation at all.
+        """
+        global _ROT_FOLDED
+        # Only the direct path needs it: it reads the packed codes, which live in
+        # the rotated basis.  The mirror path keeps V unrotated (mirror_fill
+        # applies the inverse rotation), so folding there would double-rotate.
+        if not self.rotate or self.mirror or getattr(self, "_fold_state", 0):
+            return
+        if _ROT_FOLDED:                            # another layer already did it
+            self._fold_state = 1
+            return
+        self._fold_state = 2                       # assume failure until proven
+        if os.environ.get("SGLANG_INT2_FOLD_ROT", "0") != "1":
+            return          # off by default: see the note in notes/PERF_GOAL.md
+        try:
+            model = getattr(self.runner, "model", None)
+            if model is None:
+                return
+            n = 0
+            with torch.no_grad():
+                for name, mod in model.named_modules():
+                    if not name.endswith("o_proj") or not hasattr(mod, "weight"):
+                        continue
+                    w = mod.weight
+                    if w.dim() != 2:
+                        continue
+                    hidden, cols = w.shape
+                    D = self.head_dim_hint
+                    if D is None or cols % D or D > cols:
+                        continue
+                    h = self._hadamard(D, w.device, w.dtype)
+                    blocks = [w[:, i * D:(i + 1) * D] @ h for i in range(cols // D)]
+                    w.copy_(torch.cat(blocks, dim=1))
+                    n += 1
+            if n:
+                _ROT_FOLDED = True
+                self._fold_state = 1
+                print(f"[fold] rotation folded into {n} o_proj weights (once per process)",
+                      flush=True)
+        except Exception as exc:                   # noqa: BLE001
+            print(f"[fold] skipped: {exc}", flush=True)
+
     def _hadamard(self, d, device, dtype):
-        if self._hm is None or self._hm.shape[0] != d or self._hm.device != device:
-            h = torch.ones(1, 1, device=device, dtype=torch.float32)
-            while h.shape[0] < d:
-                h = torch.cat([torch.cat([h, h], 1), torch.cat([h, -h], 1)], 0)
-            self._hm = h / (d ** 0.5)
-        return self._hm.to(dtype)
+        """The Hadamard matrix, built once and cached per (d, device, dtype).
+
+        Building it costs seven `torch.cat` launches; doing that per layer put
+        14 extra launches into every decode step, which is why the fused kernel
+        measured slower than the unfused one until this cache existed.
+        """
+        cache = self.__dict__.setdefault("_hcache", {})
+        key = (d, str(device), str(dtype))
+        h = cache.get(key)
+        if h is None:
+            if d not in self.__dict__.setdefault("_hbase", {}):
+                hb = torch.ones(1, 1, device=device, dtype=torch.float32)
+                while hb.shape[0] < d:
+                    hb = torch.cat([torch.cat([hb, hb], 1), torch.cat([hb, -hb], 1)], 0)
+                self._hbase[d] = hb / (d ** 0.5)
+            h = self._hbase[d].to(dtype).contiguous()
+            cache[key] = h
+        return h
 
     def _rot(self, v):
-        """Rotate the channel dimension before quantisation (orthogonal)."""
+        """Rotate the channel dimension before quantisation (orthogonal).
+
+        The matmul runs in the tensor's own dtype: bf16 x bf16 with an fp32
+        accumulator is exact enough for an orthogonal transform (the rotation
+        only has to be the *same* one on both sides), and casting a [1,8,128]
+        tensor to fp32 and back costs two extra kernel launches per layer --
+        which showed up as 8.6 ms per token of pure launch overhead."""
         if not self.rotate:
             return v
-        return torch.matmul(v.float(), self._hadamard(v.shape[-1], v.device, torch.float32)).to(v.dtype)
+        shape = v.shape
+        if os.environ.get("SGLANG_INT2_ROT_FP32", "1") == "1":
+            # fp32, matching the reference implementation: a bf16 matmul changes
+            # ~0.03% of the quantised codes (measured), so the default is exact.
+            h = self._hadamard(v.shape[-1], v.device, torch.float32)
+            return (v.reshape(-1, shape[-1]).float() @ h).to(v.dtype).view(shape)
+        h = self._hadamard(v.shape[-1], v.device, v.dtype)
+        return (v.reshape(-1, shape[-1]) @ h).view(shape)
 
     def _tick(self, name, t0, sync=True):
         if not os.environ.get("SGLANG_INT2_PROF"):
@@ -611,10 +804,14 @@ class Int2VAttnBackend(AttentionBackend):
     def _decode_fast(self, q, k, v, layer, forward_batch, pool, save_kv_cache=True):
         """Single-request decode: five tensor ops per layer instead of thirteen."""
         if getattr(pool, "k_mirror", None) is None:      # graph capture path
-            pool.mirror_alloc(int(getattr(self, "_ctx_cap", 8192)), 1)
+            pool.mirror_alloc(int(getattr(self, "_ctx_cap", None) or pool.size), 1)
         Hq, Hkv, D = layer.tp_q_head_num, layer.tp_k_head_num, layer.qk_head_dim
         li = layer.layer_id
-        step = self._step
+        # one cache shared by all layers: the per-request views are identical for
+        # every layer of a decode step, and rebuilding them 36 times per token
+        # (stage_slots, arange, dict churn) was most of the 0.40 ms/layer of
+        # Python overhead.
+        step = self.runner.__dict__.setdefault("_int2_step", {})
         out_loc = forward_batch.out_cache_loc
         key = out_loc.data_ptr()
         if step.get("fkey") != key:                 # once per decode step
@@ -653,23 +850,98 @@ class Int2VAttnBackend(AttentionBackend):
             # no mirror: the kernel unpacks the INT2 history and only the recent
             # window stays bf16
             j = li - pool.start_layer
-            rot_v = self._rot(v.view(1, Hkv, D)).view(Hkv, D)
-            pool.write_kv(li, forward_batch.out_cache_loc, k.view(1, Hkv, D),
-                          rot_v.view(1, Hkv, D).view(1, Hkv * D).view(1, Hkv, D),
-                          step["stg"], positions=self._step["pos"])
-            out_buf = torch.empty(Hq, D, dtype=q.dtype, device=q.device)
+            _p = self._prof is not None and os.environ.get("SGLANG_INT2_DEC_PROF") == "1"
+            _t0 = time.perf_counter()
+            _skip_w = os.environ.get("SGLANG_INT2_SKIP_WRITE") == "1"
+            rot_v = (v.view(Hkv, D) if _skip_w
+                     else self._rot(v.view(1, Hkv, D)).view(Hkv, D))
+            _t1 = time.perf_counter()
+            _skip_w = os.environ.get("SGLANG_INT2_SKIP_WRITE") == "1"
+            _skip_c = os.environ.get("SGLANG_INT2_SKIP_COMPRESS") == "1"
+            if not _skip_w:
+                pool.write_kv(li, forward_batch.out_cache_loc, k.view(1, Hkv, D),
+                              rot_v.view(1, Hkv, D).view(1, Hkv * D).view(1, Hkv, D),
+                              step["stg"], positions=step["pos"])
+            _t2 = time.perf_counter()
+            _ob = self.__dict__.setdefault("_obuf", {})
+            _k = (Hq, D, q.device)
+            if _k not in _ob:
+                _ob[_k] = torch.empty(Hq, D, dtype=q.dtype, device=q.device)
+            out_buf = _ob[_k]
             kk = k.view(Hkv, D)
             _zp = (pool.v_zero[j] + float(os.environ.get("SGLANG_INT2_PERTURB", "0"))
                    if os.environ.get("SGLANG_INT2_PERTURB") else pool.v_zero[j])
-            fused_decode_int2(
-                q.view(Hq, D), pool.get_key_buffer(li), pool.v_buffer[j],
-                pool.v_scale[j], _zp, pool.v_stage[j],
-                step["locs"], step["win_slots"],
-                kk, rot_v, out_buf, sl - 1,
-                (0 if os.environ.get("SGLANG_INT2_FORCE_COMP0") else step["comp"]),
-                self.group, layer.scaling)
-            o = self._rot(out_buf.view(1, Hq, D))
+            _comp = (0 if os.environ.get("SGLANG_INT2_FORCE_COMP0") else step["comp"])
+            if self._kernel_v3:
+                _sync = os.environ.get("SGLANG_INT2_SYNC_PROF") == "1"
+                if _sync:
+                    torch.cuda.synchronize()
+                    _st = time.perf_counter()
+                from .triton_decode3 import fused_decode_int2_oneday
+                _h = None
+                if self.rotate and getattr(self, "_fold_state", 0) != 1:
+                    _h = self._hadamard(D, q.device, torch.float32).contiguous()
+                out_buf = self.__dict__.setdefault(
+                    "_out3", {})
+                key_o = (Hq, D, q.device)
+                if key_o not in out_buf:
+                    out_buf[key_o] = torch.empty(Hq, D, dtype=q.dtype, device=q.device)
+                ob = out_buf[key_o]
+                _, self._v3_scratch = fused_decode_int2_oneday(
+                    q.view(Hq, D), pool.get_key_buffer(li), pool.v_buffer[j],
+                    pool.v_scale[j], _zp, pool.v_stage[j],
+                    step["locs"], step["win_slots"],
+                    k.view(Hkv, D), v.view(Hkv, D), ob,
+                    sl - 1, _comp, self.group, layer.scaling,
+                    hadamard=_h, block_t=self._v2_bt, splits=self._v2_splits,
+                    num_warps=self._v2_warps, scratch=self._v3_scratch,
+                    ring_new_slot=step["stg"])
+                if _sync:
+                    torch.cuda.synchronize()
+                    d = self.__dict__.setdefault("_sync_prof", {})
+                    d["k3"] = d.get("k3", 0.0) + (time.perf_counter() - _st)
+                    if li == getattr(self, "_prof_last_layer", -1):
+                        print(f"[sync] v3 kernel total={d['k3']*1e3:.2f} ms "
+                              f"({d['k3']*1e3/36:.3f} ms/layer)", flush=True)
+                        d.clear()
+                self._fast_compress(pool, layer, step, q, sl)
+                return ob.view(1, Hq * D)
+            if self._kernel_v2:
+                from .triton_decode2 import fused_decode_int2_split
+                _, self._v2_scratch = fused_decode_int2_split(
+                    q.view(Hq, D), pool.get_key_buffer(li), pool.v_buffer[j],
+                    pool.v_scale[j], _zp, pool.v_stage[j],
+                    step["locs"], step["win_slots"],
+                    kk, rot_v, out_buf, sl - 1, _comp,
+                    self.group, layer.scaling,
+                    block_t=self._v2_bt, splits=self._v2_splits,
+                    num_warps=self._v2_warps, scratch=self._v2_scratch)
+            else:
+                fused_decode_int2(
+                    q.view(Hq, D), pool.get_key_buffer(li), pool.v_buffer[j],
+                    pool.v_scale[j], _zp, pool.v_stage[j],
+                    step["locs"], step["win_slots"],
+                    kk, rot_v, out_buf, sl - 1, _comp,
+                    self.group, layer.scaling)
+            _t3 = time.perf_counter()
+            if getattr(self, "_fold_state", 0) != 1:
+                o = self._rot(out_buf.view(1, Hq, D))
+            else:
+                o = out_buf.view(1, Hq, D)
+            _t4 = time.perf_counter()
             self._fast_compress(pool, layer, step, q, sl)
+            _t5 = time.perf_counter()
+            if _p:
+                acc = self.__dict__.setdefault("_dec_prof", {})
+                for kk, dv in (("rotin", _t1 - _t0), ("write", _t2 - _t1),
+                               ("kernel", _t3 - _t2), ("rotout", _t4 - _t3),
+                               ("compress", _t5 - _t4)):
+                    acc[kk] = acc.get(kk, 0.0) + dv
+                if li == getattr(self, "_prof_last_layer", -1):
+                    tot = sum(acc.values())
+                    items = " ".join(f"{kk}={v*1e6:.0f}us" for kk, v in acc.items())
+                    print(f"[dprof] {items} total={tot*1e6:.0f}us", flush=True)
+                    acc.clear()
             return o.view(1, Hq * D)
         if self._graph_mode:                     # static shapes, device indices
             j = li - pool.start_layer
@@ -748,7 +1020,60 @@ class Int2VAttnBackend(AttentionBackend):
         return pool.v_stage[li - pool.start_layer][st]
 
     @torch.no_grad()
+    def _prof_init(self):
+        if self._prof is None:
+            return
+        pool = None
+        for b in (self.attn_backends.values() if hasattr(self, "attn_backends") else []):
+            pool = getattr(b, "token_to_kv_pool", None) or pool
+        if pool is not None:
+            self._prof_last_layer = pool.start_layer + pool.layer_num - 1
+
+    def _pref_tick(self, key, t0, li):
+        if os.environ.get("SGLANG_INT2_PREF_PROF") != "1":
+            return t0
+        d = self.__dict__.setdefault("_pref_prof", {})
+        d[key] = d.get(key, 0.0) + (time.perf_counter() - t0)
+        # print once per request: the last stage of the last layer
+        if key == "rtn" and li == getattr(self, "_prof_last_layer", -1):
+            tot = sum(d.values())
+            items = " ".join(f"{k}={v*1e3:.1f}ms" for k, v in d.items())
+            print(f"[pref] {items} total={tot*1e3:.1f}ms", flush=True)
+            d.clear()
+        return time.perf_counter()
+
+    def _prof_add(self, key, dt, li, p, ext, sl):
+        if self._prof is None:
+            return
+        try:
+            self._prof[key] = self._prof.get(key, 0.0) + dt
+            self._prof["_last_li"] = li
+            if p + ext == sl and li == getattr(self, "_prof_last_layer", -1):
+                total = sum(v for k, v in self._prof.items() if not k.startswith("_"))
+                items = " ".join(f"{k}={v*1e3:.0f}ms" for k, v in self._prof.items()
+                                 if not k.startswith("_"))
+                print(f"[prof] prefill {sl} tokens: {items} total={total*1e3:.0f}ms",
+                      flush=True)
+                self._prof = {}
+        except Exception as e:                                  # never break a run
+            print(f"[prof] skipped: {e}", flush=True)
+            self._prof = None
+
     def forward_decode(self, q, k, v, layer, forward_batch, save_kv_cache=True):
+        _cpu = os.environ.get("SGLANG_INT2_CPU_PROF") == "1"
+        if _cpu:
+            _c0 = time.perf_counter()
+        out = self._forward_decode_inner(q, k, v, layer, forward_batch, save_kv_cache)
+        if _cpu:
+            d = self.__dict__.setdefault("_cpu_prof", {})
+            d["n"] = d.get("n", 0) + 1
+            d["t"] = d.get("t", 0.0) + (time.perf_counter() - _c0)
+            if d["n"] % 36 == 0:
+                print(f"[cpu] {d['n']} layers, {d['t']*1e3:.2f} ms total, "
+                      f"{d['t']*1e3/d['n']:.3f} ms/layer", flush=True)
+        return out
+
+    def _forward_decode_inner(self, q, k, v, layer, forward_batch, save_kv_cache=True):
         pool = forward_batch.token_to_kv_pool
         if ((self.mirror or self._direct_int2) and self._fast and save_kv_cache
                 and forward_batch.seq_lens.numel() == 1):
@@ -849,8 +1174,11 @@ class Int2VAttnBackend(AttentionBackend):
                 out = torch.zeros(1, Hq, D, dtype=q_.dtype, device=q_.device)
                 t3 = self._tick("stub", t0)
             elif self.fused:
-                # predates the current kernel signature; fail loudly instead of
-                # raising ImportError inside the forward pass
+                # This branch predates the current decode kernel: fused_decode_int2
+                # takes an in-place signature (k_new, v_new, out, n_old) and knows
+                # nothing about head_v.  Fail loudly instead of raising ImportError
+                # from inside the forward pass; the reported numbers use the
+                # mirror path (SGLANG_INT2_FUSED=0).
                 raise NotImplementedError(
                     "SGLANG_INT2_FUSED is not wired to fused_decode_int2; "
                     "use the mirror path or call the kernel directly")
